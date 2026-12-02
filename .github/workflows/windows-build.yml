@@ -1,0 +1,150 @@
+name: Windows installer
+
+on:
+  push:
+    branches: [master]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build, test, and package x64
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Locate Visual Studio
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -version '[18.0,19.0)' -requires Microsoft.VisualStudio.Component.VC.ATLMFC -property installationPath
+          if (-not $vs) { throw 'Visual Studio 2026 with MFC is required.' }
+          "BULB_VS_PATH=$vs" >> $env:GITHUB_ENV
+
+      - name: Build Release x64
+        shell: pwsh
+        run: |
+          & "$env:BULB_VS_PATH\MSBuild\Current\Bin\amd64\MSBuild.exe" CP_Main_10.sln /m /p:Configuration=Release /p:Platform=x64 /verbosity:minimal
+
+      - name: Run the Bulb test suite
+        shell: cmd
+        run: |
+          call "%BULB_VS_PATH%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          call tests\run_tests.bat
+
+      - name: Compile the installer and write its SHA-256
+        shell: pwsh
+        run: |
+          $redist = Get-ChildItem "$env:BULB_VS_PATH\VC\Redist\MSVC" -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64' } |
+            Where-Object {
+              (Test-Path -LiteralPath "$_\Microsoft.VC145.CRT\msvcp140.dll") -and
+              (Test-Path -LiteralPath "$_\Microsoft.VC145.MFC\mfc140u.dll")
+            } |
+            Select-Object -First 1
+          if (-not $redist) { throw 'The x64 v145 CRT and MFC redistributables were not found.' }
+
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path -LiteralPath $iscc)) { throw 'Inno Setup 6 was not found.' }
+          $version = (Get-Item -LiteralPath 'Release64/Bulb.exe').VersionInfo.ProductVersion
+          $installerName = "BulbSetup-$version-x64-ci"
+          $out = Join-Path $env:RUNNER_TEMP 'bulb-artifact'
+          & $iscc "/DRedist=$redist" "/O$out" "/F$installerName" 'DittoSetup/BulbSetup.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $installer = Join-Path $out "$installerName.exe"
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $installerName.exe" | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+
+      - name: Upload installer and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bulb-installer-x64
+          path: ${{ runner.temp }}/bulb-artifact/*
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 0
+
+  attest:
+    name: Attest installer provenance
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: bulb-installer-x64
+          path: installer
+
+      - name: Attest the installer
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: installer/*.exe
+
+  release:
+    name: Publish CI prerelease
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: attest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      attestations: read
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: bulb-installer-x64
+          path: installer
+
+      - name: Verify and publish the installer
+        shell: bash
+        working-directory: installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Expected a tag in the form vMAJOR.MINOR.PATCH." >&2
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          installer="BulbSetup-$version-x64-ci.exe"
+          if [[ ! -f "$installer" ]]; then
+            echo "Release tag $GITHUB_REF_NAME does not match the built installer version." >&2
+            exit 1
+          fi
+
+          checksum="$(cat SHA256SUMS.txt)"
+          actual="$(sha256sum --binary "$installer")"
+          if [[ "${actual%% *}  $installer" != "${checksum%$'\r'}" ]]; then
+            echo "The installer does not match SHA256SUMS.txt." >&2
+            exit 1
+          fi
+          gh attestation verify "$installer" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/windows-build.yml" \
+            --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+
+          tag_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)"
+          if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+            echo "The release tag no longer points to the built commit." >&2
+            exit 1
+          fi
+
+          gh release create "$GITHUB_REF_NAME" "$installer" SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
+            --title "Bulb $version CI build" \
+            --notes "Built and tested by [GitHub Actions]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). The installer has a GitHub build attestation and is unsigned for Windows."

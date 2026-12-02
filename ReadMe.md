@@ -40,6 +40,12 @@ To install Bulb, download the installer from [Releases](https://github.com/Pintu
 3. Installer (optional): compile `DittoSetup\BulbSetup.iss` with [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 4. Tests: run `tests\run_tests.bat` from a Visual Studio developer prompt.
 
+## CI releases
+
+Push a new version tag such as `v0.9.6` to publish a GitHub prerelease. The tag version must match the application's product version. The workflow runs the tests and verifies the build attestation before attaching the x64 installer and `SHA256SUMS.txt` to the release.
+
+Verify a downloaded installer with `gh attestation verify BulbSetup-0.9.6-x64-ci.exe --repo Pintu7/Bulb`.
+
 ## License
 
 Bulb is distributed under the GNU General Public License v3, the same license as Ditto: see [LICENSE](LICENSE). The original copyright and credits stay with Ditto's authors.

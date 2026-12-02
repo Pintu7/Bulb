@@ -4,7 +4,9 @@
 #define MyAppExe       "Bulb.exe"
 #define MyAppVersion   GetFileVersion("..\Release64\Bulb.exe")
 ; shortcut: pinned to the installed toolset's redist version, update it when Visual Studio updates the redist
+#ifndef Redist
 #define Redist         "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Redist\MSVC\14.51.36231\x64"
+#endif
 
 [Setup]
 AppId={{C3EACA63-16E3-4856-BFD5-50B3DD312F24}

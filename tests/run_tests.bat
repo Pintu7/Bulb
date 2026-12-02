@@ -3,7 +3,9 @@ rem Builds and runs Bulb's standalone checks with the Visual Studio compiler.
 setlocal
 rem a CL=/MP left from a parallel Bulb build would break the files that use stdafx.h's #import
 set CL=
-call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>nul || exit /b 1
+if not defined VCINSTALLDIR (
+	call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>nul || exit /b 1
+)
 set OUT=%~dp0bin
 if not exist "%OUT%" mkdir "%OUT%"
 set FAILED=0
